@@ -22,11 +22,6 @@
 const WINDOW: usize = 32768;
 const MIN_MATCH: usize = 4;
 const MAX_MATCH: usize = 258;
-/// Candidates are tried until one is this long. Above the longest match
-/// there is, so the longest candidate always wins: a quality line that
-/// repeats an earlier one whole is one match, which the first long
-/// candidate may fall short of.
-const NICE_MATCH: usize = MAX_MATCH * 4;
 const INSERT_IN_MATCH: usize = 16;
 /// With binned qualities matches are long and alike, and four positions find
 /// nearly all that sixteen do: 12% faster for files 0.5% larger, which still
@@ -88,7 +83,9 @@ pub(crate) fn kind(data: &[u8]) -> Option<Kind> {
             None => return None,
         }
     }
-    let mut seen = [0u64; 4];
+    // Independent bitsets keep repeated bytes from updating the same word
+    // on every iteration. Combine them before counting distinct bytes.
+    let mut seen = [[0u64; 4]; 4];
     let mut records = 0;
     let mut overlapping = 0;
     let mut sequences = [(0, 0); OVERLAP_READS];
@@ -100,8 +97,8 @@ pub(crate) fn kind(data: &[u8]) -> Option<Kind> {
             break;
         }
         let end = line_end(data, qual);
-        for &b in &data[qual..end] {
-            seen[(b >> 6) as usize] |= 1 << (b & 63);
+        for (i, &b) in data[qual..end].iter().enumerate() {
+            seen[i & 3][(b >> 6) as usize] |= 1 << (b & 63);
         }
         let sequence = (seq, plus - 1);
         if records % 4 == 3 && sequence.1 - sequence.0 >= 2 * OVERLAP_KEY {
@@ -121,7 +118,9 @@ pub(crate) fn kind(data: &[u8]) -> Option<Kind> {
         records += 1;
         pos = end + 1;
     }
-    let values: u32 = seen.iter().map(|w| w.count_ones()).sum();
+    let values: u32 = (0..4)
+        .map(|i| (seen[0][i] | seen[1][i] | seen[2][i] | seen[3][i]).count_ones())
+        .sum();
     // Every fourth record is tested.
     (records > 0).then_some(Kind {
         binned: values <= MAX_BINS,
@@ -216,7 +215,7 @@ fn dist_symbol(t: &Tables, d: usize) -> usize {
 /// input alongside them.
 type Token = u32;
 const MATCH: u32 = 1 << 31;
-/// A literal run of bases, which the writer codes four at a time.
+/// Every complete group of four in this literal run contains only bases.
 const BASES: u32 = 1 << 30;
 
 /// The two bits that tell A, C, T and G apart, in that order.
@@ -225,8 +224,9 @@ const BASE_ORDER: [u8; 4] = *b"ACTG";
 /// Four bases as one byte, two bits each, the first in the low bits.
 #[inline(always)]
 fn quad_index(word: u32) -> usize {
-    let two = (word >> 1) & 0x0303_0303;
-    ((two | two >> 6 | two >> 12 | two >> 18) & 0xff) as usize
+    // Move the two bits at 1, 9, 17 and 25 to 24, 26, 28 and 30.
+    const PACK: u32 = (1 << 23) | (1 << 17) | (1 << 11) | (1 << 5);
+    ((word & 0x0606_0606).wrapping_mul(PACK) >> 24) as usize
 }
 
 /// The four bases each index stands for, to tell them from other bytes
@@ -293,6 +293,9 @@ impl Tokens {
             return;
         }
         self.end_run();
+        // A mixed run uses the regular literal writer. No need to check
+        // the same groups again when writing the codes.
+        let mut flag = BASES;
         let mut quads = bytes.chunks_exact(4);
         for q in &mut quads {
             let word = u32::from_le_bytes(q.try_into().unwrap());
@@ -300,6 +303,7 @@ impl Tokens {
             if QUAD_BYTES[index] == word {
                 self.quads[index] += 1;
             } else {
+                flag = 0;
                 for &b in q {
                     self.lit_freq[b as usize] += 1;
                 }
@@ -308,7 +312,7 @@ impl Tokens {
         for &b in quads.remainder() {
             self.lit_freq[b as usize] += 1;
         }
-        self.buf.push(bytes.len() as u32 | BASES);
+        self.buf.push(bytes.len() as u32 | flag);
     }
     #[inline(always)]
     fn end_run(&mut self) {
@@ -372,6 +376,8 @@ pub struct Matcher {
     /// Four candidates per bucket, most recent in the low 32 bits, so an
     /// insert is one shift and store.
     table: Box<[u128; 1 << HASH_BITS]>,
+    /// In four-byte mode, one more byte of the hash per candidate.
+    tags: Box<[u32; 1 << HASH_BITS]>,
     /// Where each read starting with a given 16 bases was last seen.
     reads: Box<[u32; 1 << READ_BITS]>,
     /// Where 16 bases were last seen at an anchor of a sequence line.
@@ -422,6 +428,10 @@ impl Matcher {
     fn new() -> Self {
         Self {
             table: vec![0u128; 1 << HASH_BITS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            tags: vec![0u32; 1 << HASH_BITS]
                 .into_boxed_slice()
                 .try_into()
                 .unwrap(),
@@ -495,7 +505,7 @@ impl Matcher {
         if dist > WINDOW || data[cand..cand + READ_KEY] != data[start..start + READ_KEY] {
             return (0, 0);
         }
-        (extend(data, cand, start, end - start), dist)
+        (extend(data, cand, start, end - start, READ_KEY), dist)
     }
 
     /// The 16 bases at `pos` and where the anchor table keeps them.
@@ -511,22 +521,40 @@ impl Matcher {
     fn hash(bytes: u32) -> usize {
         (bytes.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
     }
-    /// The bucket for the bytes at a position, of which `self.context` count.
+
+    /// Insert `pos`, returning the old bucket unless a match is impossible.
     #[inline(always)]
-    fn bucket(&self, word: u64) -> usize {
-        ((word & self.context).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - HASH_BITS)) as usize
+    fn insert_word(&mut self, word: u64, pos: usize) -> Option<u128> {
+        let hash = (word & self.context).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let h = (hash >> (64 - HASH_BITS)) as usize;
+        let bucket = self.table[h];
+        self.table[h] = bucket << 32 | u128::from(self.stored(pos));
+        // Equal four-byte prefixes must have equal tags. With six bytes
+        // in the hash the last two can differ even for a valid match.
+        if self.context == u32::MAX as u64 {
+            let tag = (hash >> (64 - HASH_BITS - 8)) as u8;
+            let tags = self.tags[h];
+            self.tags[h] = tags << 8 | u32::from(tag);
+            // A zero byte in the XOR means a tag matched. Only then is
+            // it worth loading the four candidates and comparing them.
+            let diff = tags ^ u32::from_ne_bytes([tag; 4]);
+            if diff.wrapping_sub(0x0101_0101) & !diff & 0x8080_8080 == 0 {
+                return None;
+            }
+        }
+        Some(bucket)
     }
+
     #[inline(always)]
     fn load4(data: &[u8], pos: usize) -> u32 {
         u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap())
     }
     #[inline(always)]
-    fn insert(&mut self, data: &[u8], pos: usize) {
-        if pos + 8 > data.len() {
-            return;
+    fn insert_range(&mut self, data: &[u8], start: usize, end: usize) {
+        for pos in start..end.min(data.len().saturating_sub(7)) {
+            let word = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+            self.insert_word(word, pos);
         }
-        let h = self.bucket(u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap()));
-        self.table[h] = self.table[h] << 32 | u128::from(self.stored(pos));
     }
 
     /// Longest match at `pos` among the bucket candidates (and inserts `pos`).
@@ -541,17 +569,17 @@ impl Matcher {
             return self.find_near_end(data, pos, end);
         }
         let cur = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
-        let h = self.bucket(cur);
-        let bucket = self.table[h];
+        let Some(bucket) = self.insert_word(cur, pos) else {
+            return (0, 0);
+        };
         let stored = self.stored(pos);
-        self.table[h] = bucket << 32 | u128::from(stored);
         let max = (end - pos).min(MAX_MATCH * 4);
         // Entries from earlier blocks are further back than `pos`.
         let reach = pos.min(WINDOW);
         let mut lens = [0u32; 4];
         let mut dists = [0usize; 4];
         // Longest prefix first, then the most recent candidate.
-        let mut best = 0u32;
+        let mut best = (0u32, 0usize);
         for way in 0..4 {
             let dist = stored.wrapping_sub((bucket >> (32 * way)) as u32) as usize;
             let valid = dist.wrapping_sub(1) < reach;
@@ -561,22 +589,24 @@ impl Matcher {
             let len = if valid { diff.trailing_zeros() / 8 } else { 0 };
             lens[way] = len;
             dists[way] = dist;
-            best = best.max(len << 2 | (3 - way as u32));
+            if len > best.0 {
+                best = (len, dist);
+            }
         }
-        let len = (best >> 2) as usize;
+        let len = best.0 as usize;
         if len < MIN_MATCH {
             return (0, 0);
         }
         if len < 8 || max <= 8 {
-            return (len.min(max), dists[3 - (best & 3) as usize]);
+            return (len.min(max), best.1);
         }
         let mut best = (0usize, 0usize);
         for way in 0..4 {
             if lens[way] == 8 {
-                let len = extend(data, pos - dists[way], pos, max);
+                let len = extend(data, pos - dists[way], pos, max, 8);
                 if len > best.0 {
                     best = (len, dists[way]);
-                    if len >= NICE_MATCH {
+                    if len == max {
                         break;
                     }
                 }
@@ -608,10 +638,10 @@ impl Matcher {
             if dist > WINDOW || Self::load4(data, cand) != cur {
                 continue;
             }
-            let len = extend(data, cand, pos, max);
+            let len = extend(data, cand, pos, max, MIN_MATCH);
             if len > best.0 {
                 best = (len, dist);
-                if len >= NICE_MATCH {
+                if len == max {
                     break;
                 }
             }
@@ -633,7 +663,7 @@ impl Matcher {
                 let here = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
                 let before = u64::from_le_bytes(data[pos - 1..pos + 7].try_into().unwrap());
                 if here == before {
-                    let len = extend(data, pos - 1, pos, (end - pos).min(MAX_MATCH * 4));
+                    let len = extend(data, pos - 1, pos, (end - pos).min(MAX_MATCH * 4), 8);
                     tok.matched(t, len, 1);
                     pos += len;
                     continue;
@@ -649,37 +679,18 @@ impl Matcher {
             // Insert the first positions inside the match so later data can
             // refer to them, then skip it. Inserting all of a long match
             // costs 10% of the speed for 0.5% of the size.
-            let stop = (pos + len).min(limit);
-            let mut p = pos + 1;
-            let insert_until = (pos + 1 + self.insert_in_match).min(stop);
-            while p < insert_until {
-                self.insert(data, p);
-                p += 1;
-            }
+            let stop = (pos + len).min(limit).min(pos + 1 + self.insert_in_match);
+            self.insert_range(data, pos + 1, stop);
             pos += len;
         }
         tok.literals(&data[pos.max(start)..end]);
     }
 }
 
-/// Match length between `data[cand..]` and `data[pos..]`, at least 4, at most `max`.
+/// Extend a match past the `known` bytes already compared.
 #[inline(always)]
-fn extend(data: &[u8], cand: usize, pos: usize, max: usize) -> usize {
-    // Slice once so the loops need no bounds checks.
-    let (a, b) = (&data[cand..cand + max], &data[pos..pos + max]);
-    let mut len = 4;
-    while len + 8 <= max {
-        let x = u64::from_le_bytes(a[len..len + 8].try_into().unwrap())
-            ^ u64::from_le_bytes(b[len..len + 8].try_into().unwrap());
-        if x != 0 {
-            return len + (x.trailing_zeros() / 8) as usize;
-        }
-        len += 8;
-    }
-    while len < max && a[len] == b[len] {
-        len += 1;
-    }
-    len
+fn extend(data: &[u8], cand: usize, pos: usize, max: usize, known: usize) -> usize {
+    known + common(data, cand + known, pos + known, max - known)
 }
 
 /// Match length between `data[cand..]` and `data[pos..]`, at most `max`.
@@ -754,21 +765,14 @@ impl<'a> Tokenizer<'a> {
             let prev = &data[pstart..pstart + plen];
             let cur = &data[start..end];
             let n = prev.len().min(cur.len());
-            let mut lcp = 0;
-            while lcp < n && prev[lcp] == cur[lcp] {
-                lcp += 1;
-            }
+            let lcp = common(data, pstart, start, n);
             let dist = start - pstart;
             if lcp >= MIN_MATCH && dist <= WINDOW {
                 if !self.tok.lengthen(self.t, lcp, dist) {
                     self.tok.matched(self.t, lcp, dist);
                 }
                 let lim = (start + lcp + 1).saturating_sub(MIN_MATCH);
-                let mut p = start;
-                while p < lim {
-                    self.matcher.insert(data, p);
-                    p += 1;
-                }
+                self.matcher.insert_range(data, start, lim);
                 pos = start + lcp;
                 // Names from the SRA give the read number twice, as in
                 // `@ERR3239279.17 17/1`. The second is the first again, a
@@ -873,7 +877,7 @@ impl<'a> Tokenizer<'a> {
                 continue;
             };
             let dist = pos - cand;
-            let len = extend(data, cand, pos, end - pos);
+            let len = extend(data, cand, pos, end - pos, ANCHOR_KEY);
             // The match may have begun before the anchor.
             let mut back = 0;
             while pos - back > literals
@@ -1356,9 +1360,9 @@ pub fn deflate(input: &[u8], matcher: &mut Matcher, out: &mut Vec<u8>) {
             count + LEN_EXTRA[symbol - 257] as u32,
         )
     });
-    // Four bases' codes together, and their length, when that fits 32 bits.
+    // Twelve codes of at most four bits each fit in one put_small.
     let base_lens = BASE_ORDER.map(|b| lit_lens[b as usize] as u32);
-    let quads_fit = base_lens.iter().all(|&len| (1..=8).contains(&len));
+    let quads_fit = base_lens.iter().all(|&len| (1..=4).contains(&len));
     let quad_table: [(u32, u32); 256] = std::array::from_fn(|index| {
         let (mut bits, mut count) = (0u32, 0u32);
         if quads_fit {
@@ -1372,54 +1376,30 @@ pub fn deflate(input: &[u8], matcher: &mut Matcher, out: &mut Vec<u8>) {
     });
     let mut ip = 0usize;
     for &tk in &tok.buf {
-        if tk & MATCH == 0 && tk & BASES != 0 && quads_fit {
+        if tk & MATCH == 0 {
             let len = (tk & !BASES) as usize;
-            let run = &input[ip..ip + len];
+            let mut rest = &input[ip..ip + len];
             ip += len;
-            let (mut pending, mut held) = (0u64, 0u32);
-            let mut quads = run.chunks_exact(4);
-            for q in &mut quads {
-                let word = u32::from_le_bytes(q.try_into().unwrap());
-                let index = quad_index(word);
-                let (bits, count) = if QUAD_BYTES[index] == word {
-                    quad_table[index]
-                } else {
-                    // Not four bases: at most 60 bits, written on their own.
-                    if held > 0 {
-                        w.put_small(pending, held);
-                        (pending, held) = (0, 0);
-                    }
-                    for &b in &q[..3] {
-                        let e = lit_table[b as usize];
-                        w.put_small(u64::from(e & 0xff_ffff), e >> 24);
-                    }
-                    let e = lit_table[q[3] as usize];
-                    (e & 0xff_ffff, e >> 24)
+            if tk & BASES != 0 && quads_fit {
+                let quad = |q: &[u8]| {
+                    let word = u32::from_le_bytes(q.try_into().unwrap());
+                    let (bits, count) = quad_table[quad_index(word)];
+                    (u64::from(bits), count)
                 };
-                if held + count > 56 {
-                    w.put_small(pending, held);
-                    (pending, held) = (0, 0);
+                let mut groups = rest.chunks_exact(12);
+                for g in &mut groups {
+                    let (c0, l0) = quad(&g[..4]);
+                    let (c1, l1) = quad(&g[4..8]);
+                    let (c2, l2) = quad(&g[8..12]);
+                    w.put_small(c0 | c1 << l0 | c2 << (l0 + l1), l0 + l1 + l2);
                 }
-                pending |= u64::from(bits) << held;
-                held += count;
+                rest = groups.remainder();
             }
-            if held > 0 {
-                w.put_small(pending, held);
-            }
-            for &b in quads.remainder() {
-                let e = lit_table[b as usize];
-                w.put_small(u64::from(e & 0xff_ffff), e >> 24);
-            }
-        } else if tk & MATCH == 0 {
-            let len = (tk & !BASES) as usize;
-            let run = &input[ip..ip + len];
-            ip += len;
             // Several codes per put: up to 56 bits fit.
             let code = |b: u8| {
                 let e = lit_table[b as usize];
                 (u64::from(e & 0xff_ffff), e >> 24)
             };
-            let mut rest = run;
             if four {
                 let mut quads = rest.chunks_exact(4);
                 for q in &mut quads {
@@ -1525,6 +1505,25 @@ mod tests {
         let n = d.gzip_decompress(&out, &mut buf).unwrap();
         assert_eq!(&buf[..n], data);
         out.len()
+    }
+
+    #[test]
+    fn tags_keep_possible_matches_in_both_hash_modes() {
+        let mut m = Matcher::new();
+        // Four distinct tags in the same bucket. The oldest entry matches.
+        let data = b"abcdakknarykatnsabcd1234";
+        for pos in [0, 4, 8, 12] {
+            assert_eq!(m.find(data, pos, data.len()), (0, 0));
+        }
+        assert_eq!(m.find(data, 16, data.len()), (4, 16));
+
+        // These six-byte keys share a bucket but have different tags.
+        // Their four-byte match must still be found.
+        m.retire(data.len());
+        m.context = u64::MAX >> (64 - 8 * BINNED_CONTEXT);
+        let data = b"abcd0D..abcd38..";
+        m.insert_range(data, 0, 1);
+        assert_eq!(m.find(data, 8, data.len()), (4, 8));
     }
 
     #[test]
