@@ -403,12 +403,11 @@ impl Sample {
         let (bases, remaining_bases) = seq.as_chunks::<4>();
         let (qualities, remaining_qualities) = qual.as_chunks::<4>();
         let (cycles, remaining_cycles) = self.cycles[..seq.len()].as_chunks_mut::<4>();
-        let base_index = |b| crate::kmer::base_to_2bit(b).unwrap_or(4) as u8;
 
         for ((bases, qualities), cycles) in bases.iter().zip(qualities).zip(cycles) {
-            let codes = bases.map(base_index);
+            let codes = bases.map(crate::kmer::base_code);
             for i in 0..4 {
-                let q = usize::from(qualities[i] - 33);
+                let q = usize::from(qualities[i]) - 33;
                 let base = &mut cycles[i][usize::from(codes[i])];
                 base.count += 1;
                 base.quality_sum += q as u64;
@@ -424,8 +423,8 @@ impl Sample {
             .zip(remaining_cycles)
             .enumerate()
         {
-            let code = base_index(b);
-            let q = usize::from(q - 33);
+            let code = crate::kmer::base_code(b);
+            let q = usize::from(q) - 33;
             let base = &mut cycle[usize::from(code)];
             base.count += 1;
             base.quality_sum += q as u64;
@@ -445,16 +444,15 @@ impl Sample {
             self.cycles.resize(seq.len(), Cycle::default());
         }
         let mut window = KmerWindow::default();
-        let code = |b| crate::kmer::base_to_2bit(b).unwrap_or(4) as u8;
         if !no_kmer {
             // Seed the window without counting any 5-mer from the prefix.
             for &b in &seq[kept.saturating_sub(4)..kept] {
-                window.add(code(b), &mut self.kmers);
+                window.add(crate::kmer::base_code(b), &mut self.kmers);
             }
         }
         for pos in kept..seq.len() {
-            let b = code(seq[pos]);
-            let q = usize::from(qual[pos] - 33);
+            let b = crate::kmer::base_code(seq[pos]);
+            let q = usize::from(qual[pos]) - 33;
             let base = &mut self.cycles[pos][usize::from(b)];
             base.count += 1;
             base.quality_sum += q as u64;
@@ -669,8 +667,9 @@ impl Overrep {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 enum Failure {
+    #[default]
     Pass,
     N,
     Short,
@@ -1597,6 +1596,7 @@ fn blacklisted(r: &Read, c: &Config, last: bool) -> bool {
     })
 }
 
+#[derive(Default)]
 struct Processed<'a> {
     duplicate_positions: [u64; 8],
     duplicate: bool,
@@ -1789,7 +1789,7 @@ impl PackedChunk {
         }
     }
 
-    fn add(&mut self, mut p: Processed, a: &Args) {
+    fn add(&mut self, p: &mut Processed, a: &Args) {
         self.count += 1;
         self.duplicates += usize::from(p.duplicate);
         if !p.skipped {
@@ -1963,28 +1963,13 @@ fn process<'a>(
     mut r2: Option<Read<'a>>,
     c: &Config,
     overlap_scratch: &mut Vec<u8>,
-) -> Processed<'a> {
+    p: &mut Processed<'a>,
+) {
     let a = &c.args;
-    let mut p = Processed {
-        duplicate_positions: [0; 8],
-        duplicate: false,
-        reads: [None, None],
-        failed_reads: [None, None],
-        merged: None,
-        overlapped: None,
-        failures: [Failure::Pass; 2],
-        adapter_reads: 0,
-        adapter_bases: 0,
-        poly_x: Vec::new(),
-        corrected_reads: 0,
-        corrected_bases: 0,
-        insert: None,
-        skipped: false,
-    };
     if blacklisted(&r1, c, false) || r2.as_ref().is_some_and(|r| blacklisted(r, c, true)) {
         p.skipped = true;
         p.reads = [Some(r1), r2];
-        return p;
+        return;
     }
     if a.fix_mgi_id {
         for r in std::iter::once(&mut r1).chain(r2.iter_mut()) {
@@ -2173,7 +2158,6 @@ fn process<'a>(
         }
     }
     p.reads = [Some(r1), r2];
-    p
 }
 
 struct ReadBatch {
@@ -2484,7 +2468,10 @@ fn process_chunk<'a>(
             .as_ref()
             .map(|d| d.positions(&r1.seq, r2.as_ref().map(|r| r.seq.as_ref())))
             .unwrap_or([0; 8]);
-        let mut p = process(r1, r2, &config, &mut overlap_scratch);
+        // Keep the record in one place through processing and packing.
+        // Passing it by value copies all the optional reads for every pair.
+        let mut p = Processed::default();
+        process(r1, r2, &config, &mut overlap_scratch, &mut p);
         p.duplicate = duplicate_flags.is_some_and(|flags| flags[index]);
         if shared_stats {
             let passing =
@@ -2521,7 +2508,7 @@ fn process_chunk<'a>(
             if let Some(d) = duplication {
                 packed.positions.extend_from_slice(&positions[..d.buffers]);
             }
-            packed.add(p, a);
+            packed.add(&mut p, a);
         } else {
             p.duplicate_positions = positions;
             chunk.processed.push(p);

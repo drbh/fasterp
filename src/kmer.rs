@@ -51,9 +51,9 @@ pub(crate) static LUT_IS_GC: [bool; 256] = {
 };
 
 /// Lookup table: base to 2-bit encoding (A=0, C=1, G=2, T=3)
-/// Invalid bases map to 255 (sentinel value)
+/// Other bytes map directly to the fifth counter in a cycle.
 const LUT_BASE_TO_2BIT: [u8; 256] = {
-    let mut lut = [255u8; 256];
+    let mut lut = [4u8; 256];
     lut[b'A' as usize] = 0;
     lut[b'a' as usize] = 0;
     lut[b'C' as usize] = 1;
@@ -80,17 +80,11 @@ const LUT_BASE_IDX: [u8; 256] = {
     lut
 };
 
-/// Convert base to 2-bit encoding: A=0, C=1, G=2, T=3
-/// Uses lookup table for O(1) performance
+/// A=0, C=1, G=2, T=3, other=4. Only codes below 4 enter the rolling window.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(crate) fn base_to_2bit(b: u8) -> Option<u32> {
-    let code = LUT_BASE_TO_2BIT[b as usize];
-    if code == 255 {
-        None
-    } else {
-        Some(u32::from(code))
-    }
+pub(crate) fn base_code(b: u8) -> u8 {
+    LUT_BASE_TO_2BIT[b as usize]
 }
 
 /// Get base index for `quality_curves`: A=0, T=1, C=2, G=3
@@ -122,14 +116,14 @@ pub(crate) fn count_k5_2bit(seq: &[u8], kmer_table: &mut [usize; 1024]) {
     let mut code: u32 = 0;
     let mut valid_count: usize = 0;
 
-    // SAFETY: All accesses are bounds-checked by the loop structure
-    // and LUT_BASE_TO_2BIT is 256 elements (all u8 values valid)
+    // SAFETY: i is in bounds and only two-bit codes are added to the
+    // masked window, so the resulting index is always below 1024.
     unsafe {
         for i in 0..seq.len() {
             let b = *seq.get_unchecked(i);
-            let c = *LUT_BASE_TO_2BIT.get_unchecked(b as usize);
+            let c = base_code(b);
 
-            if c == 255 {
+            if c >= 4 {
                 // Hit an N or invalid base - reset window
                 code = 0;
                 valid_count = 0;

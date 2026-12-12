@@ -454,16 +454,17 @@ impl<'a> Inflater<'a> {
                 if len as u32 != !bits.take(16) & 0xffff {
                     return Err(Error::Bad);
                 }
+                // Stored blocks are byte-aligned. Copy the payload without
+                // passing every byte through the bit reader.
+                let start = bits.bit_pos() / 8;
+                let bytes = bits.data.get(start..start + len).ok_or(Error::More)?;
                 grow(out, *n + len);
-                for slot in &mut out[*n..*n + len] {
-                    *slot = T::byte(bits.take(8) as u8);
+                for (slot, &byte) in out[*n..*n + len].iter_mut().zip(bytes) {
+                    *slot = T::byte(byte);
                 }
                 *n += len;
-                return if bits.overrun() {
-                    Err(Error::More)
-                } else {
-                    Ok(last)
-                };
+                *bits = Bits::at(bits.data, (start + len) * 8);
+                return Ok(last);
             }
             1 => {
                 let fixed = self.fixed.get_or_insert_with(fixed_tables);
@@ -1939,7 +1940,9 @@ impl ExactRegions {
         let mut room = window + real * self.ratio + (64 << 10);
         loop {
             out.clear();
-            out.reserve(room);
+            // The estimate already includes headroom. A slightly larger
+            // region shouldn't double the capacity of each recycled buffer.
+            out.reserve_exact(room);
             let (mut used, mut written) = (0usize, 0usize);
             // SAFETY: `crafted` is initialized for its length and `out` has
             // `room` bytes of capacity; libdeflate writes at most that many
@@ -2022,6 +2025,21 @@ mod tests {
         while !inflater.block(&mut out, &mut n, &mut last_window)? {}
         out.truncate(n);
         Ok(out)
+    }
+
+    #[test]
+    fn stored_block_between_fixed_blocks() {
+        // Three empty fixed blocks put the stored header across two bytes.
+        // Its padding is nonzero. The final block copies the three bytes back.
+        let mut data = [
+            2, 8, 0x20, 0, 0xfe, 3, 0, 0xfc, 0xff, b'a', b'b', 0xff, 3, 0x22, 0,
+        ];
+        let expected = *b"ab\xffab\xff";
+        assert_eq!(inflate_all::<u8>(&data).unwrap(), expected);
+        assert_eq!(inflate_all::<u16>(&data).unwrap(), expected.map(u16::from));
+        assert!(matches!(inflate_all::<u8>(&data[..11]), Err(Error::More)));
+        data[7] ^= 1;
+        assert!(matches!(inflate_all::<u8>(&data[..11]), Err(Error::Bad)));
     }
 
     #[test]
