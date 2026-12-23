@@ -18,12 +18,16 @@ path = "src/main.rs"
 required-features = ["native"]
 
 [features]
-default = ["native"]
-native = [
+default = ["remote"]
+# S3 and HTTP inputs and outputs.
+remote = [
+  "native",
   "dep:aws-sdk-s3",
   "dep:aws-config",
   "dep:tokio",
   "dep:ureq",
+]
+native = [
   "dep:libdeflater",
   "dep:libdeflate-sys",
   "dep:crc32fast",
@@ -49,7 +53,8 @@ rustc-hash = "2.0"
 serde = {version = "1.0", features = ["derive"]}
 serde_json = "1.0"
 
-# Native-only dependencies (threading, networking, optimized compression)
+# Native-only dependencies (threading, optimized compression) and the clients of
+# the remote feature
 aws-config = {version = "1.0", optional = true}
 aws-sdk-s3 = {version = "1.0", optional = true}
 crossbeam-channel = "0.5"
