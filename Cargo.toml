@@ -31,15 +31,16 @@ native = [
   "dep:bytes",
   "dep:zstd",
   "dep:mimalloc",
+  "dep:flate2",
 ]
-wasm = ["dep:wasm-bindgen", "dep:js-sys", "flate2/rust_backend"]
+wasm = ["dep:wasm-bindgen", "dep:js-sys"]
 # Zero-copy export of batches to arrow-rs (readkit's `arrow` feature).
 arrow = ["readkit-batch/arrow"]
 
 [dependencies]
 anyhow = "1.0"
 clap = {version = "4.5", features = ["derive"]}
-flate2 = {version = "1.0", default-features = false}
+flate2 = {version = "1.0", default-features = false, features = ["rust_backend"]}
 indexmap = {version = "2.0", features = ["serde"]}
 memchr = "2.7"
 once_cell = "1.20"
@@ -72,13 +73,14 @@ wasm-bindgen = {version = "=0.2.92", optional = true}
 zstd = {version = "0.13", optional = true, features = ["zstdmt"]}
 
 # Streaming gzip decoding: macOS's system zlib inflates about 1.5x faster than
-# zlib-ng on Apple Silicon, other native targets use zlib-ng, and wasm uses
-# the pure Rust backend selected by the wasm feature.
+# zlib-ng on Apple Silicon, and other native targets use zlib-ng. Only the
+# native feature enables these entries. flate2 prefers a C backend to its Rust
+# one, which wasm and library builds without native use.
 [target.'cfg(target_os = "macos")'.dependencies]
-flate2 = {version = "1.0", default-features = false, features = ["zlib"]}
+flate2 = {version = "1.0", default-features = false, features = ["zlib"], optional = true}
 
 [target.'cfg(not(any(target_os = "macos", target_arch = "wasm32")))'.dependencies]
-flate2 = {version = "1.0", default-features = false, features = ["zlib-ng"]}
+flate2 = {version = "1.0", default-features = false, features = ["zlib-ng"], optional = true}
 
 [lib]
 crate-type = ["rlib"]
