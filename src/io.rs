@@ -776,11 +776,16 @@ fn decompress_members(
         for (seq, result) in results {
             pending.insert(seq, result);
             while let Some(result) = pending.remove(&next) {
+                next += 1;
+                // A job can contain only empty members before the sequential
+                // fallback. Only the final empty buffer signals EOF.
+                if result.as_ref().is_ok_and(Vec::is_empty) {
+                    continue;
+                }
                 let failed = result.is_err();
                 if sender.send(result).is_err() || failed {
                     return;
                 }
-                next += 1;
             }
         }
         let _ = sender.send(Ok(Vec::new()));
@@ -1106,6 +1111,11 @@ mod input_tests {
                 "bgzf",
                 data.chunks(60_000).flat_map(bgzf_member).collect(),
                 data.clone(),
+            ),
+            (
+                "empty BGZF member before ordinary gzip",
+                [bgzf_member(b""), plain_gzip(b"tail\n")].concat(),
+                b"tail\n".to_vec(),
             ),
             ("empty", fasterp_gzip(b""), Vec::new()),
         ] {
